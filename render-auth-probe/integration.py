@@ -147,7 +147,7 @@ async def registration_snapshot():
         async with async_playwright() as pw:
             browser=await pw.chromium.launch(headless=True)
             try:
-                applications=await kfront_applications(browser)
+                applications=await load_applications(browser)
                 return {'code':'snapshot_confirmed','checkedAt':at,'source':'screen','applications':[a.public() for a in applications]}
             finally:
                 await browser.close()
@@ -187,10 +187,10 @@ async def find_customer(page,phase,code):
     if '入力した検索条件にあうデータがありません' in body:
         return 0
     await page.get_by_role('button',name='ダウンロード',exact=True).wait_for()
-    rows=page.get_by_role('row').filter(has=page.get_by_role('link',name=code,exact=True))
+    rows=page.get_by_role('row').filter(has=page.get_by_text(code,exact=True))
     count=await rows.count()
     if count==1:
-        await rows.get_by_role('link',name=code,exact=True).click()
+        await rows.get_by_text(code,exact=True).click()
         await page.wait_for_load_state('networkidle')
         await detect_block(page)
         if 'A1150' not in await page.locator('body').inner_text():
@@ -229,6 +229,19 @@ async def detail_matches(page,student,account):
         kind='1' if norm(kind)=='普通' else '2'
     matches=norm(bank)==account['bank'] and norm(branch)==account['branch'] and norm(number)==account['number'] and norm(kind)==account['kind'] and norm(holder)==norm(account['holder'])
     return 'confirmed_existing' if matches else 'account_mismatch'
+
+
+async def load_applications(browser):
+    # At most one fresh-session recovery for a UI/network exception after login.
+    # Explicit authentication/verification/layout failures are never retried.
+    for attempt in range(2):
+        try:
+            return await kfront_applications(browser)
+        except ProbeStop:
+            raise
+        except Exception:
+            if attempt:
+                raise
 
 
 def half_kana(text):
@@ -327,7 +340,7 @@ async def collect_reconciliation(run_id,students,allow_registration=True):
         async with async_playwright() as pw:
             browser=await pw.chromium.launch(headless=True)
             try:
-                applications=await kfront_applications(browser)
+                applications=await load_applications(browser)
                 result=[]
                 for student in students:
                     matches=[a for a in applications if a.id==student['applicationId'] and a.code==student['code'] and a.status in ('正常完了','完了')]
