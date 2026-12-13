@@ -52,7 +52,7 @@ async def detect_block(page):
         raise ProbeStop('site_system_error')
 
 
-async def kfront(page, phase):
+async def kfront(page, phase, watch_code=None):
     phase['value'] = 'login'
     await page.goto(START['kfront'], wait_until='domcontentloaded')
     await detect_block(page)
@@ -75,6 +75,7 @@ async def kfront(page, phase):
     await detect_block(page)
     # Only counts leave the page. No bank/name/code values are returned.
     count = completed = 0
+    watched = []
     seen = set()
     for number in range(1, 11):
         rows = await page.get_by_role('row').evaluate_all('''rs => rs.filter(r => r.querySelectorAll('td').length === 15).map(r => {const cs=[...r.querySelectorAll('td')];return [cs[1].innerText,cs[2].innerText,cs[6].innerText]})''')
@@ -84,9 +85,16 @@ async def kfront(page, phase):
         seen.add(signature)
         count += len(rows)
         completed += sum(row[1] in ('正常完了', '完了') for row in rows)
+        if watch_code is not None:
+            known = {'正常完了', '完了', '登録処理中', '受付処理中', '処理中', 'エラー', '中止', ''}
+            watched.extend(row[1] if row[1] in known else 'unrecognized_status'
+                           for row in rows if row[2].strip() == watch_code)
         next_page = page.get_by_role('button', name=str(number + 1), exact=True)
         if await next_page.count() == 0 or not await next_page.is_enabled():
-            return {'recordCount': count, 'pageCount': number, 'completedRecordCount': completed}
+            result = {'recordCount': count, 'pageCount': number, 'completedRecordCount': completed}
+            if watch_code is not None:
+                result.update(watchedCode=watch_code, watchedStatuses=watched)
+            return result
         if number == 10:
             raise ProbeStop('page_limit_reached')
         await next_page.click()
