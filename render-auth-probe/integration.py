@@ -85,10 +85,11 @@ async def context_for(browser,target,phase):
     return context,page
 
 
-async def kfront_applications(browser):
+async def kfront_applications(browser,trace=None):
     phase={'value':'login'}
     context,page=await context_for(browser,'kfront',phase)
     try:
+        if trace is not None: trace['step']='login_page'
         await page.goto(START['kfront'],wait_until='domcontentloaded')
         await detect_block(page)
         await page.locator('input[name="loginId"]').fill(os.environ['KFRONT_LOGIN_ID'])
@@ -99,11 +100,14 @@ async def kfront_applications(browser):
         except Exception:
             await detect_block(page)
             raise ProbeStop('login_not_confirmed') from None
+        if trace is not None: trace['step']='open_inquiry'
         phase['value']='search'
         await page.locator('a[href="#tccSideMenu"]').click()
         await page.get_by_role('link',name='申込結果照会',exact=True).click()
+        if trace is not None: trace['step']='search'
         await page.get_by_role('button',name='検索',exact=True).click()
         await page.get_by_role('button',name='csv出力',exact=True).wait_for()
+        if trace is not None: trace['step']='search_idle'
         await page.wait_for_load_state('networkidle')
         await detect_block(page)
         headers=await page.get_by_role('columnheader').all_text_contents()
@@ -113,6 +117,7 @@ async def kfront_applications(browser):
         if not all(label in joined for label in ('項目1','項目2')):
             raise ProbeStop('csv_layout_unverified')
         read_rows="rs=>rs.filter(r=>r.querySelectorAll(':scope > td').length===15).map(r=>[...r.querySelectorAll(':scope > td')].map(c=>c.innerText))"
+        if trace is not None: trace['step']='read_pages'
         result=[]
         seen=set()
         for n in range(1,101):
@@ -135,11 +140,16 @@ async def kfront_applications(browser):
             await page.wait_for_load_state('networkidle')
             await detect_block(page)
         raise ProbeStop('pagination_not_confirmed')
+    except Exception as error:
+        if trace is not None:
+            trace['errorKind']=type(error).__name__
+            trace['controls']={label:await page.get_by_role('button',name=label,exact=True).count() for label in ('ログイン','検索','csv出力')}
+        raise
     finally:
         await context.close()
 
 
-async def registration_snapshot():
+async def registration_snapshot(trace=None):
     at=datetime.now(timezone.utc).isoformat()
     if missing_keys('kfront',os.environ):
         return {'code':'credentials_missing','checkedAt':at}
@@ -147,7 +157,7 @@ async def registration_snapshot():
         async with async_playwright() as pw:
             browser=await pw.chromium.launch(headless=True)
             try:
-                applications=await load_applications(browser)
+                applications=await load_applications(browser,trace)
                 return {'code':'snapshot_confirmed','checkedAt':at,'source':'screen','applications':[a.public() for a in applications]}
             finally:
                 await browser.close()
@@ -187,10 +197,11 @@ async def find_customer(page,phase,code):
     if '入力した検索条件にあうデータがありません' in body:
         return 0
     await page.get_by_role('button',name='ダウンロード',exact=True).wait_for()
-    rows=page.get_by_role('row').filter(has=page.get_by_text(code,exact=True))
-    count=await rows.count()
+    rows=page.get_by_role('row')
+    matches=await rows.evaluate_all('''(rs,code)=>rs.flatMap((r,i)=>{const c=r.querySelectorAll(':scope > td');if(c.length!==12)return [];const m=c[1].innerText.trim().match(/^(\\d{1,15})(?:\\s|[^\\d]|$)/);return m&&m[1]===code?[i]:[]})''',code)
+    count=len(matches)
     if count==1:
-        await rows.get_by_text(code,exact=True).click()
+        await rows.nth(matches[0]).get_by_role('button',name='詳細',exact=True).click()
         await page.wait_for_load_state('networkidle')
         await detect_block(page)
         if 'A1150' not in await page.locator('body').inner_text():
@@ -231,12 +242,13 @@ async def detail_matches(page,student,account):
     return 'confirmed_existing' if matches else 'account_mismatch'
 
 
-async def load_applications(browser):
+async def load_applications(browser,trace=None):
     # At most one fresh-session recovery for a UI/network exception after login.
     # Explicit authentication/verification/layout failures are never retried.
     for attempt in range(2):
         try:
-            return await kfront_applications(browser)
+            if trace is not None: trace['attempt']=attempt+1
+            return await kfront_applications(browser,trace)
         except ProbeStop:
             raise
         except Exception:
