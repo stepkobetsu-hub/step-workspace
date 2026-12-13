@@ -12,7 +12,7 @@ Kfrontとコレクトのログイン・照会可否だけを確認する、オ�
 
 Render Workflow。root directoryはこのフォルダ。Pythonランタイム。
 
-Build command: `pip install -r requirements.txt && python -m playwright install chromium`
+Build command: `pip install -r requirements.txt && PLAYWRIGHT_BROWSERS_PATH=0 python -m playwright install chromium`
 
 Run command: `python main.py`
 
