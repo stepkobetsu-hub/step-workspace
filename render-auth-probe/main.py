@@ -1,6 +1,7 @@
 from render import Retry, TaskContext, Workflows
 from probe import preflight, run_probe
 from focused import run as run_focused
+from reporting_schedule import reporting_schedule
 from integration import registration_snapshot as snapshot, collect_reconciliation as reconcile
 
 # Do not retry failed logins: avoid account lockouts and uncertain repeated submissions.
@@ -25,6 +26,10 @@ async def registration_snapshot(_ctx: TaskContext):
 @app.task(name='collect_reconciliation', timeout_seconds=1200)
 async def collect_reconciliation(_ctx: TaskContext, run_id: str, students: list):
     return await reconcile(run_id, students)
+
+@app.task(name='collect_reporting_schedule', timeout_seconds=90)
+async def collect_reporting_schedule(_ctx: TaskContext):
+    return await reporting_schedule()
 
 if __name__ == '__main__':
     app.start()
