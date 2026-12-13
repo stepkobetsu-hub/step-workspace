@@ -127,6 +127,10 @@ async def kfront_applications(browser,trace=None):
                 raise ProbeStop('pagination_not_confirmed')
             seen.add(signature)
             result.extend(parse_screen_row(r) for r in rows)
+            if trace is not None and 'layout' not in trace:
+                complete=next((r for r in rows if r[2].strip() in ('正常完了','完了')),None)
+                if complete:
+                    trace['layout']=[{'column':i,'shape':re.sub(r'[^\s\d()（）:：/－-]', 'X',re.sub(r'\d','#',text)), 'digitLengths':[len(v) for v in re.findall(r'\d+',unicodedata.normalize('NFKC',text))]} for i,text in enumerate(complete) if i in (3,4,5)]
             if len(result)>3000:
                 raise ProbeStop('pagination_not_confirmed')
             next_button=page.get_by_role('button',name=str(n+1),exact=True)
@@ -151,6 +155,7 @@ async def kfront_applications(browser,trace=None):
 
 async def registration_snapshot(trace=None):
     at=datetime.now(timezone.utc).isoformat()
+    trace={} if trace is None else trace
     if missing_keys('kfront',os.environ):
         return {'code':'credentials_missing','checkedAt':at}
     try:
@@ -158,7 +163,7 @@ async def registration_snapshot(trace=None):
             browser=await pw.chromium.launch(headless=True)
             try:
                 applications=await load_applications(browser,trace)
-                return {'code':'snapshot_confirmed','checkedAt':at,'source':'screen','applications':[a.public() for a in applications]}
+                return {'code':'snapshot_confirmed','checkedAt':at,'source':'screen','applications':[a.public() for a in applications], '_layout':trace.get('layout',[])}
             finally:
                 await browser.close()
     except ProbeStop as e:
