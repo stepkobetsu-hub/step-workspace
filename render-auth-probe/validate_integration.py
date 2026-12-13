@@ -5,8 +5,10 @@ from integration import (async_playwright, registration_snapshot, collect_reconc
                          context_for, collect_login, find_customer)
 
 async def run():
-    snapshot=await registration_snapshot()
+    trace={}
+    snapshot=await registration_snapshot(trace)
     out={'snapshotCode':snapshot['code'],'applicationCount':len(snapshot.get('applications',[]))}
+    out['snapshotTrace']=trace
     if snapshot['code']=='snapshot_confirmed':
         students=[{'code':a['code'],'name':a['name'],'applicationId':'|'.join((a['code'],a['submittedAt'],a['status'])),'kana':''} for a in snapshot['applications'] if a['status'] in ('正常完了','完了')]
         result=await collect_reconciliation('validation-read-only',students,allow_registration=False)
