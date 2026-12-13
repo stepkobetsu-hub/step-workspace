@@ -48,7 +48,13 @@ def bank_from_cells(bank_cell, account_cell, holder_cell):
     bank_codes = re.findall(r'(?<!\d)\d{4}(?!\d)', bank_cell)
     branches = re.findall(r'(?<!\d)\d{3}(?!\d)', bank_cell)
     numbers = re.findall(r'(?<!\d)\d{7}(?!\d)', account_cell)
+    # Kfront renders the deposit type as the bank-standard numeric code above the account number.
+    # Accept only the two verified Collect types; do not infer unsupported types.
     kinds = [k for k in ('普通', '当座') if k in account_cell]
+    lines=[v.strip() for v in account_cell.splitlines() if v.strip()]
+    numeric_kind=lines[0] if len(lines)==2 and lines[0] in ('1','2') and re.fullmatch(r'\d{7}',lines[1]) else None
+    if numeric_kind and not kinds:
+        kinds=['普通' if numeric_kind=='1' else '当座']
     if len(bank_codes)!=1 or len(branches)!=1 or len(numbers)!=1 or len(kinds)!=1 or not holder_cell.strip():
         return {}
     return {'bank':bank_codes[0], 'branch':branches[0], 'number':numbers[0], 'kind':'1' if kinds[0]=='普通' else '2', 'holder':holder_cell.strip()}
@@ -127,10 +133,6 @@ async def kfront_applications(browser,trace=None):
                 raise ProbeStop('pagination_not_confirmed')
             seen.add(signature)
             result.extend(parse_screen_row(r) for r in rows)
-            if trace is not None and 'layout' not in trace:
-                complete=next((r for r in rows if r[2].strip() in ('正常完了','完了')),None)
-                if complete:
-                    trace['layout']=[{'column':i,'shape':re.sub(r'[^\s\d()（）:：/－-]', 'X',re.sub(r'\d','#',text)), 'digitLengths':[len(v) for v in re.findall(r'\d+',unicodedata.normalize('NFKC',text))]} for i,text in enumerate(complete) if i in (3,4,5)]
             if len(result)>3000:
                 raise ProbeStop('pagination_not_confirmed')
             next_button=page.get_by_role('button',name=str(n+1),exact=True)
@@ -163,7 +165,7 @@ async def registration_snapshot(trace=None):
             browser=await pw.chromium.launch(headless=True)
             try:
                 applications=await load_applications(browser,trace)
-                return {'code':'snapshot_confirmed','checkedAt':at,'source':'screen','applications':[a.public() for a in applications], '_layout':trace.get('layout',[])}
+                return {'code':'snapshot_confirmed','checkedAt':at,'source':'screen','applications':[a.public() for a in applications]}
             finally:
                 await browser.close()
     except ProbeStop as e:
@@ -319,7 +321,10 @@ async def reconcile_one(browser,student,application,allow_registration):
                 status=await detail_matches(page,student,account)
                 if status=='confirmed_existing' and attempted:
                     status='registered_confirmed'
-                return {**base,'status':status}
+                result={**base,'status':status}
+                if status in ('name_mismatch','unverified'):
+                    result['_schema']=await page.locator('tr').evaluate_all('''rs=>rs.map(r=>({labels:[...r.querySelectorAll(':scope > th')].map(e=>e.innerText.trim()).filter(s=>s.length<40&&!/\d/.test(s)),cells:r.querySelectorAll(':scope > td').length,fields:[...r.querySelectorAll(':scope > td input,:scope > td select')].map(e=>({tag:e.tagName,id:e.id,name:e.name,type:e.type}))})).filter(r=>r.labels.length)''')
+                return result
             if attempted:
                 # Do not repeat a create after an uncertain response in this run.
                 return {**base,'status':'registration_unconfirmed'}
