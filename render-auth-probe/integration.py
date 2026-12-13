@@ -235,9 +235,14 @@ async def find_customer(page,phase,code):
     return count
 
 
+def single_code(text,length):
+    codes=re.findall(r'(?<!\d)\d{'+str(length)+r'}(?!\d)',unicodedata.normalize('NFKC',text))
+    return codes[0] if len(codes)==1 else ''
+
+
 async def detail_matches(page,student,account):
     # Read only rendered field values; do not export or persist this mapping.
-    data=await page.locator('tr').evaluate_all('''rs=>rs.map(r=>({label:[...r.querySelectorAll(':scope > th')].map(e=>e.innerText).join(' '),text:[...r.querySelectorAll(':scope > td')].map(e=>e.innerText).join(' ')}))''')
+    data=await page.locator('tr').evaluate_all('''rs=>rs.map(r=>({label:[...r.querySelectorAll(':scope > th')].at(-1)?.innerText||'',text:[...r.querySelectorAll(':scope > td')].map(e=>e.innerText).join(' ')}))''')
     values={norm(r['label']).lstrip('*＊'):r['text'].strip() for r in data if r['label']}
     async def value(field,labels):
         locator=page.locator('#'+field)
@@ -252,8 +257,11 @@ async def detail_matches(page,student,account):
     name=await value('kokyakuName',('請求先顧客名',))
     if norm(code)!=student['code'] or norm(name)!=norm(student['name']):
         return 'name_mismatch'
-    bank=await value('kinyukikanCd',('金融機関コード',))
-    branch=await value('shitenCd',('支店コード',))
+    bank=await value('kinyukikanCd',('金融機関コード','金融機関名'))
+    branch=await value('shitenCd',('支店コード','支店名'))
+    # A1150 renders bank/branch names with their codes; require one unambiguous code.
+    bank=single_code(bank,4)
+    branch=single_code(branch,3)
     number=await value('kouzaNo',('口座番号',))
     kind=await value('kouzaSyubetu',('口座種別','預金種目'))
     holder=await value('kouzaMeiginin',('口座名義人（カナ）','口座名義人(カナ)','口座名義人'))
