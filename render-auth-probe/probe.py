@@ -5,6 +5,9 @@ import re
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
+# Keep browser binaries inside the deployed package, outside Render build-only caches.
+os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", "0")
+
 from playwright.async_api import async_playwright
 
 ORIGINS = {'kfront': 'https://sec.kfront.jp', 'collect': 'https://web4.r-lease.co.jp'}
@@ -166,8 +169,16 @@ async def preflight():
             browser = await pw.chromium.launch(headless=True)
             await browser.close()
         return {'code': 'browser_ready'}
-    except Exception:
-        return {'code': 'browser_unavailable'}
+    except Exception as error:
+        # Return fixed diagnostics only; never return a raw browser exception.
+        message = str(error).lower()
+        if "executable doesn't exist" in message:
+            code = 'browser_binary_missing'
+        elif 'shared libraries' in message or 'missing dependencies' in message:
+            code = 'browser_os_dependencies_missing'
+        else:
+            code = 'browser_unavailable'
+        return {'code': code}
 
 
 async def run_probe(target='all'):
