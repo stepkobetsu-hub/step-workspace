@@ -110,6 +110,7 @@ async def kfront_applications(browser,trace=None):
         phase['value']='search'
         await page.locator('a[href="#tccSideMenu"]').click()
         await page.get_by_role('link',name='申込結果照会',exact=True).click()
+        await page.wait_for_load_state('load')
         if trace is not None: trace['step']='search'
         await page.get_by_role('button',name='検索',exact=True).click()
         await page.get_by_role('button',name='csv出力',exact=True).wait_for()
@@ -152,6 +153,10 @@ async def kfront_applications(browser,trace=None):
         if trace is not None:
             trace['errorKind']=type(error).__name__
             trace['controls']={label:await page.get_by_role('button',name=label,exact=True).count() for label in ('ログイン','検索','csv出力')}
+            body=await page.locator('body').inner_text()
+            trace['tokens']=[v for v in ('システムエラー','検索条件','ありません','該当','日付','期間','入力','ログイン','項目1','項目2','検索結果') if v in body]
+            trace['rows']=await page.locator('tr').evaluate_all("rs=>rs.filter(r=>r.querySelectorAll(':scope > td').length===15).length")
+            trace['fields']=await page.locator('input,select').evaluate_all("es=>es.filter(e=>e.getClientRects().length).map(e=>({name:e.name,id:e.id,type:e.type,empty:!e.value,disabled:e.disabled,checked:e.type==='checkbox'?e.checked:undefined}))")
         raise
     finally:
         await context.close()
@@ -178,6 +183,7 @@ async def registration_snapshot(trace=None):
 
 async def collect_login(page,phase):
     phase['value']='login'
+    phase['step']='login'
     await page.goto(START['collect'],wait_until='domcontentloaded')
     await detect_block(page)
     await page.locator('input[name="kaishaCd"]').fill(os.environ['COLLECT_COMPANY_CODE'])
@@ -191,14 +197,17 @@ async def collect_login(page,phase):
         await detect_block(page)
         raise ProbeStop('login_not_confirmed') from None
     phase['value']='search'
+    phase['step']='menu'
     await menu.click()
 
 
 async def find_customer(page,phase,code):
     phase['value']='search'
+    phase['step']='search_fields'
     await page.locator('#searchKokyakuNo').fill(code)
     await page.locator('#matchTypeKokyakuNo').select_option('2')
     await page.get_by_role('checkbox').check()
+    phase['step']='search_submit'
     await page.get_by_role('button',name='検索',exact=True).click()
     await page.wait_for_load_state('domcontentloaded')
     await page.wait_for_function("document.body.innerText.includes('入力した検索条件にあうデータがありません') || [...document.querySelectorAll('input,button')].some(e=>(e.innerText||e.value||'').trim()==='ダウンロード')")
@@ -206,14 +215,17 @@ async def find_customer(page,phase,code):
     body=await page.locator('body').inner_text()
     if '入力した検索条件にあうデータがありません' in body:
         return 0
+    phase['step']='search_results'
     await page.get_by_role('button',name='ダウンロード',exact=True).wait_for()
     rows=page.get_by_role('row')
     matches=await rows.evaluate_all('''(rs,code)=>rs.flatMap((r,i)=>{const c=r.querySelectorAll(':scope > td');if(c.length!==12)return [];const m=c[1].innerText.trim().match(/^(\\d{1,15})(?:\\s|[^\\d]|$)/);return m&&m[1]===code?[i]:[]})''',code)
     count=len(matches)
     if count==1:
+        phase['step']='detail_button'
         await rows.nth(matches[0]).get_by_role('button',name='詳細',exact=True).click()
         await page.wait_for_load_state('domcontentloaded')
         await detect_block(page)
+        phase['step']='detail_page'
         await page.get_by_text('A1150',exact=False).first.wait_for()
         if 'A1150' not in await page.locator('body').inner_text():
             raise ProbeStop('browser_or_site_error')
@@ -313,6 +325,7 @@ async def reconcile_one(browser,student,application,allow_registration):
     if account['bank']=='9900':
         return {**base,'status':'unsupported_bank'}
     attempted=False
+    diagnostic={}
     for attempt in range(2):
         phase={'value':'login'}
         context,page=await context_for(browser,'collect',phase)
@@ -340,13 +353,19 @@ async def reconcile_one(browser,student,application,allow_registration):
             await register_customer(page,phase,student,account)
             # A new authenticated session performs the post-registration search.
         except ProbeStop as error:
+            diagnostic={'stage':phase.get('step',phase['value']),'errorKind':error.code}
             if error.code in ('verification_or_access_denied','login_not_confirmed'):
                 return {**base,'status':'unverified'}
-        except Exception:
-            pass
+        except Exception as error:
+            diagnostic={'stage':phase.get('step',phase['value']),'errorKind':type(error).__name__}
+            try:
+                diagnostic['controls']={label:await page.get_by_role('button',name=label,exact=True).count() for label in ('検索','詳細','ダウンロード')}
+                diagnostic['screens']=re.findall(r'\bA\d{4}\b',await page.locator('body').inner_text())[:3]
+            except Exception:
+                pass
         finally:
             await context.close()
-    return {**base,'status':'registration_unconfirmed' if attempted else 'unverified'}
+    return {**base,'status':'registration_unconfirmed' if attempted else 'unverified','_diagnostic':diagnostic}
 
 
 async def collect_reconciliation(run_id,students,allow_registration=True):
