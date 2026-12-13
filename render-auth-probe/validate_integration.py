@@ -21,7 +21,12 @@ async def run():
                 context,page=await context_for(browser,'collect',phase)
                 await collect_login(page,phase)
                 import os
-                count=await find_customer(page,phase,os.environ['COLLECT_PROBE_CODE'])
+                try:
+                    count=await find_customer(page,phase,os.environ['COLLECT_PROBE_CODE'])
+                except Exception:
+                    out['searchControlSchema']=await page.locator('tr').evaluate_all('''rs=>rs.filter(r=>r.querySelectorAll(':scope > td').length===12).map(r=>({cells:r.querySelectorAll(':scope > td').length,controls:[...r.querySelectorAll('a,button,input')].map(e=>({tag:e.tagName,name:e.name,id:e.id,type:e.type,isNumericText:/^\\d+$/.test(e.innerText?.trim()||''),label:/詳細|検索|戻る/.test(e.innerText||e.value||'')?(e.innerText||e.value):undefined}))}))''')
+                    out['searchHeaders']=await page.get_by_role('columnheader').all_text_contents()
+                    raise
                 if count==1:
                     out['detailSchema']=await page.locator('tr').evaluate_all('''rs=>rs.map(r=>({label:[...r.querySelectorAll(':scope > th')].map(e=>e.innerText).join(' ').trim(),tdCount:r.querySelectorAll(':scope > td').length,fields:[...r.querySelectorAll(':scope > td input,:scope > td select')].map(e=>({tag:e.tagName,id:e.id,name:e.name,type:e.type}))})).filter(r=>r.label)''')
             finally:
