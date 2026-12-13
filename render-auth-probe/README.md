@@ -30,3 +30,14 @@ COLLECT_PROBE_CODEには照会する既存顧客番号を指定します。パ�
 `python -m unittest -v test_probe.py`
 
 失敗結果には秘密を含む可能性がある生の例外を出力しません。`credentials_missing` は未設定であり、サイトから拒否されたことを意味しません。
+
+
+## Render実機検証（2026-12-13 日本時間15:57〜15:58）
+
+- 配備済みWorkflow: `wfl-dcf3r4fb9u1s738a4gf0`（My Workspace / Singapore）。手動配備・オンデマンド実行、定期実行なし。
+- ブラウザ起動: `browser_ready` を確認。ブラウザは `PLAYWRIGHT_BROWSERS_PATH=0` でパッケージ内に配備。
+- Kfront: 新規ブラウザから環境変数の認証で `login_and_lookup_confirmed`。2ページ・正常完了5件を確認。実行ID `trn-09h4gdcf43ommu3gg009dm7ug`。
+- コレクト: 別の新規ブラウザから環境変数の認証で `login_and_lookup_confirmed`。設定された検証顧客番号の完全一致検索で1件。実行ID `trn-09h4gdcf441umu3gg009dm7v0`。
+- 人による正規サイトの対話的ログインや既存Cookieは使用せず、Render実行環境だけで確認。今回の成功は今後のサイト変更・追加認証・パスワード変更時まで保証するものではありません。
+- 生徒マスタ更新、コレクト顧客登録、メール送信、週次処理との接続は実行していません。既存週次タスク・管理画面の設定は維持。
+- 認証情報はRender Environmentに本人が直接保存。ソース・実行引数・結果には含めません。
