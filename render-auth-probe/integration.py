@@ -114,7 +114,7 @@ async def kfront_applications(browser,trace=None):
         await page.get_by_role('button',name='検索',exact=True).click()
         await page.get_by_role('button',name='csv出力',exact=True).wait_for()
         if trace is not None: trace['step']='search_idle'
-        await page.wait_for_load_state('networkidle')
+        await page.wait_for_load_state('domcontentloaded')
         await detect_block(page)
         headers=await page.get_by_role('columnheader').all_text_contents()
         joined=norm(' '.join(headers))
@@ -123,6 +123,7 @@ async def kfront_applications(browser,trace=None):
         if not all(label in joined for label in ('項目1','項目2')):
             raise ProbeStop('csv_layout_unverified')
         read_rows="rs=>rs.filter(r=>r.querySelectorAll(':scope > td').length===15).map(r=>[...r.querySelectorAll(':scope > td')].map(c=>c.innerText))"
+        await page.wait_for_function("[...document.querySelectorAll('tr')].some(r=>r.querySelectorAll(':scope > td').length===15)")
         if trace is not None: trace['step']='read_pages'
         result=[]
         seen=set()
@@ -143,7 +144,8 @@ async def kfront_applications(browser,trace=None):
                     raise ProbeStop('pagination_not_confirmed')
                 return result
             await next_button.click()
-            await page.wait_for_load_state('networkidle')
+            await page.wait_for_load_state('domcontentloaded')
+            await page.wait_for_function('''old=>JSON.stringify([...document.querySelectorAll('tr')].filter(r=>r.querySelectorAll(':scope > td').length===15).map(r=>{const c=[...r.querySelectorAll(':scope > td')];return [c[1].innerText,c[2].innerText,c[6].innerText,c[7].innerText]}))!==JSON.stringify(old)''',arg=[list(v) for v in signature])
             await detect_block(page)
         raise ProbeStop('pagination_not_confirmed')
     except Exception as error:
@@ -198,7 +200,8 @@ async def find_customer(page,phase,code):
     await page.locator('#matchTypeKokyakuNo').select_option('2')
     await page.get_by_role('checkbox').check()
     await page.get_by_role('button',name='検索',exact=True).click()
-    await page.wait_for_load_state('networkidle')
+    await page.wait_for_load_state('domcontentloaded')
+    await page.wait_for_function("document.body.innerText.includes('入力した検索条件にあうデータがありません') || [...document.querySelectorAll('input,button')].some(e=>(e.innerText||e.value||'').trim()==='ダウンロード')")
     await detect_block(page)
     body=await page.locator('body').inner_text()
     if '入力した検索条件にあうデータがありません' in body:
@@ -209,8 +212,9 @@ async def find_customer(page,phase,code):
     count=len(matches)
     if count==1:
         await rows.nth(matches[0]).get_by_role('button',name='詳細',exact=True).click()
-        await page.wait_for_load_state('networkidle')
+        await page.wait_for_load_state('domcontentloaded')
         await detect_block(page)
+        await page.get_by_text('A1150',exact=False).first.wait_for()
         if 'A1150' not in await page.locator('body').inner_text():
             raise ProbeStop('browser_or_site_error')
     elif count==0:
@@ -296,7 +300,7 @@ async def register_customer(page,phase,student,account):
             await dialog.dismiss()
     page.on('dialog',dialog_handler)
     await page.get_by_role('button',name='登録',exact=True).click()
-    await page.wait_for_load_state('networkidle')
+    await page.wait_for_load_state('domcontentloaded')
     phase['value']='read'
     await detect_block(page)
 
@@ -323,7 +327,7 @@ async def reconcile_one(browser,student,application,allow_registration):
                     status='registered_confirmed'
                 result={**base,'status':status}
                 if status in ('name_mismatch','unverified'):
-                    result['_schema']=await page.locator('tr').evaluate_all('''rs=>rs.map(r=>({labels:[...r.querySelectorAll(':scope > th')].map(e=>e.innerText.trim()).filter(s=>s.length<40&&!/\d/.test(s)),cells:r.querySelectorAll(':scope > td').length,fields:[...r.querySelectorAll(':scope > td input,:scope > td select')].map(e=>({tag:e.tagName,id:e.id,name:e.name,type:e.type}))})).filter(r=>r.labels.length)''')
+                    result['_schema']=await page.locator('tr').evaluate_all(r'''rs=>rs.map(r=>({labels:[...r.querySelectorAll(':scope > th')].map(e=>e.innerText.trim()).filter(s=>s.length<40&&!/\d/.test(s)),cells:r.querySelectorAll(':scope > td').length,fields:[...r.querySelectorAll(':scope > td input,:scope > td select')].map(e=>({tag:e.tagName,id:e.id,name:e.name,type:e.type}))})).filter(r=>r.labels.length)''')
                 return result
             if attempted:
                 # Do not repeat a create after an uncertain response in this run.
@@ -347,6 +351,7 @@ async def reconcile_one(browser,student,application,allow_registration):
 
 async def collect_reconciliation(run_id,students,allow_registration=True):
     at=datetime.now(timezone.utc).isoformat()
+    trace={'step':'start'}
     if not isinstance(students,list) or len(students)>100 or not isinstance(run_id,str):
         return {'code':'invalid_input','checkedAt':at}
     try:
@@ -362,7 +367,8 @@ async def collect_reconciliation(run_id,students,allow_registration=True):
         async with async_playwright() as pw:
             browser=await pw.chromium.launch(headless=True)
             try:
-                applications=await load_applications(browser)
+                applications=await load_applications(browser,trace)
+                trace['step']='collect'
                 result=[]
                 for student in students:
                     matches=[a for a in applications if a.id==student['applicationId'] and a.code==student['code'] and a.status in ('正常完了','完了')]
@@ -377,6 +383,6 @@ async def collect_reconciliation(run_id,students,allow_registration=True):
             finally:
                 await browser.close()
     except ProbeStop as error:
-        return {'code':error.code,'checkedAt':at}
-    except Exception:
-        return {'code':'browser_or_site_error','checkedAt':at}
+        return {'code':error.code,'checkedAt':at,'_trace':trace}
+    except Exception as error:
+        return {'code':'browser_or_site_error','checkedAt':at,'_trace':{**trace,'errorKind':type(error).__name__}}
