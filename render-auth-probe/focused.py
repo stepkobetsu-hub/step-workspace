@@ -5,7 +5,7 @@ import json
 import os
 import re
 from datetime import datetime, timezone
-from probe import (async_playwright, ORIGINS, ProbeStop, collect, detect_block,
+from probe import (async_playwright, ORIGINS, START, ProbeStop, detect_block,
                    kfront, missing_keys, request_allowed)
 
 
@@ -21,6 +21,11 @@ async def diagnostics(page, target, student_code, error):
     for label in ('検索', 'csv出力', '個別登録', '登録'):
         data[label + 'Buttons'] = await page.get_by_role('button', name=label, exact=True).count()
     data['formEntryButtons'] = await page.get_by_role('button', name=re.compile('個別登録')).count()
+    data['formEntryLinks'] = await page.get_by_role('link', name=re.compile('個別登録')).count()
+    text = await page.locator('body').inner_text()
+    data['systemErrorVisible'] = bool(re.search(r'システム.{0,8}エラー|エラー.{0,8}発生', text))
+    data['loginRequiredVisible'] = 'ログイン' in text and await page.locator('input[name="password"]').count() > 0
+    data['visibleControlNames'] = await page.locator('input,button,a').evaluate_all('''es=>es.filter(e=>e.getClientRects().length && (e.tagName!=='INPUT' || ['button','submit','image'].includes(e.type))).map(e=>(e.innerText || e.value || e.alt || '').trim()).filter(s=>s && s.length<40 && /登録|検索|戻|請求先顧客/.test(s)).map(s=>s.replace(/[0-9０-９]+/g,'#')).slice(0,20)''')
     if target == 'kfront':
         rows = await page.get_by_role('row').evaluate_all('''rs=>rs.filter(r=>r.querySelectorAll('td').length===15).map(r=>{let c=[...r.querySelectorAll('td')];return [c[2].innerText,c[6].innerText]})''')
         known = {'正常完了', '完了', '登録処理中', '受付処理中', '処理中', 'エラー', '中止', ''}
@@ -51,9 +56,24 @@ async def check_one(target, student_code):
                 if target == 'kfront':
                     values = await kfront(page, phase, watch_code=student_code)
                     return {'target': target, 'code': 'lookup_confirmed', **values}
-                values = await collect(page, phase)
-                phase['value'] = 'search'  # Allow the empty form's navigation POST only.
-                await page.get_by_role('button', name='個別登録', exact=True).click()
+                phase['value'] = 'login'
+                await page.goto(START['collect'], wait_until='domcontentloaded')
+                await detect_block(page)
+                await page.locator('input[name="kaishaCd"]').fill(os.environ['COLLECT_COMPANY_CODE'])
+                await page.locator('input[name="userId"]').fill(os.environ['COLLECT_USER_ID'])
+                await page.locator('input[name="password"]').fill(os.environ['COLLECT_PASSWORD'])
+                await page.locator('input[name="forward_login"]').click()
+                menu = page.get_by_role('button', name='■請求先顧客情報管理', exact=True)
+                await menu.wait_for(timeout=15000)
+                phase['value'] = 'search'  # Empty navigation only; do not perform customer search.
+                await menu.click()
+                entry = page.get_by_role('button', name=re.compile('個別登録'))
+                try:
+                    await entry.wait_for(timeout=10000)
+                except Exception:
+                    entry = page.get_by_role('link', name=re.compile('個別登録'))
+                    await entry.wait_for(timeout=5000)
+                await entry.click()
                 phase['value'] = 'read'  # Block further POSTs before inspecting the form.
                 await detect_block(page)
                 await page.get_by_role('button', name='登録', exact=True).wait_for(timeout=10000)
@@ -66,8 +86,7 @@ async def check_one(target, student_code):
                 screen = re.search(r'\bA\d{4}\b', text)
                 return {'target': target, 'code': 'registration_form_confirmed',
                         'screenId': screen.group(0) if screen else None,
-                        'fieldPresence': present, 'submitClicked': False,
-                        'matchedCount': values.get('matchedCount')}
+                        'fieldPresence': present, 'submitClicked': False}
             except Exception as error:
                 code = error.code if isinstance(error, ProbeStop) else 'browser_or_site_error'
                 try:
@@ -83,15 +102,19 @@ async def check_one(target, student_code):
         return {'target': target, 'stage': phase['value'], 'code': 'browser_or_site_error'}
 
 
-async def run(student_code):
+async def run(student_code, target='all'):
     if not re.fullmatch(r'\d{1,15}', student_code):
         return {'code': 'student_code_invalid'}
+    if target not in ('all', 'kfront', 'collect'):
+        return {'code': 'target_invalid'}
+    targets = ('kfront', 'collect') if target == 'all' else (target,)
     return {'checkedAt': datetime.now(timezone.utc).isoformat(), 'mode': 'read_only',
-            'results': [await check_one(target, student_code) for target in ('kfront', 'collect')]}
+            'results': [await check_one(item, student_code) for item in targets]}
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--student-code', required=True)
+    parser.add_argument('--target', choices=('all','kfront','collect'), default='all')
     args = parser.parse_args()
-    print('STEP_FOCUSED_CHECK=' + json.dumps(asyncio.run(run(args.student_code)), ensure_ascii=False), flush=True)
+    print('STEP_FOCUSED_CHECK=' + json.dumps(asyncio.run(run(args.student_code, args.target)), ensure_ascii=False), flush=True)
