@@ -9,6 +9,26 @@ from probe import (async_playwright, ORIGINS, ProbeStop, collect, detect_block,
                    kfront, missing_keys, request_allowed)
 
 
+async def diagnostics(page, target, student_code, error):
+    # Fixed labels/counts only; no raw exception, account inputs, names, or bank fields.
+    message = str(error)
+    kind = 'timeout' if type(error).__name__ == 'TimeoutError' else 'operation_error'
+    if 'strict mode violation' in message:
+        kind = 'ambiguous_control'
+    if 'unexpected keyword argument' in message:
+        kind = 'function_signature'
+    data = {'errorKind': kind}
+    for label in ('検索', 'csv出力', '個別登録', '登録'):
+        data[label + 'Buttons'] = await page.get_by_role('button', name=label, exact=True).count()
+    data['formEntryButtons'] = await page.get_by_role('button', name=re.compile('個別登録')).count()
+    if target == 'kfront':
+        rows = await page.get_by_role('row').evaluate_all('''rs=>rs.filter(r=>r.querySelectorAll('td').length===15).map(r=>{let c=[...r.querySelectorAll('td')];return [c[2].innerText,c[6].innerText]})''')
+        known = {'正常完了', '完了', '登録処理中', '受付処理中', '処理中', 'エラー', '中止', ''}
+        data['watchedStatusesOnCurrentPage'] = [r[0] if r[0] in known else 'unrecognized_status' for r in rows if r[1].strip()==student_code]
+        data['currentPageRowCount'] = len(rows)
+    return data
+
+
 async def check_one(target, student_code):
     missing = missing_keys(target, os.environ)
     if missing:
@@ -48,6 +68,13 @@ async def check_one(target, student_code):
                         'screenId': screen.group(0) if screen else None,
                         'fieldPresence': present, 'submitClicked': False,
                         'matchedCount': values.get('matchedCount')}
+            except Exception as error:
+                code = error.code if isinstance(error, ProbeStop) else 'browser_or_site_error'
+                try:
+                    diagnostic = await diagnostics(page, target, student_code, error)
+                except Exception:
+                    diagnostic = {'errorKind': 'diagnostics_unavailable'}
+                return {'target': target, 'stage': phase['value'], 'code': code, **diagnostic}
             finally:
                 await browser.close()
     except ProbeStop as error:
