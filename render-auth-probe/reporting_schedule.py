@@ -75,7 +75,8 @@ def report_day(rows, target):
             debit = date_in_cell(cells[1], period.year, period.month)
         if cells[0] == "回収結果連絡日" and debit is not None:
             report = date_in_cell(cells[1], period.year, period.month)
-            if report and debit.month == period.month and 0 <= (report - debit).days <= 45:
+            following = date(period.year + (period.month == 12), period.month % 12 + 1, 1)
+            if report and period <= debit and (debit - following).days < 7 and 0 <= (report - debit).days <= 45:
                 candidates.add((period, debit, report))
     matching = [item for item in candidates if item[2] == target]
     if len(matching) > 1:
