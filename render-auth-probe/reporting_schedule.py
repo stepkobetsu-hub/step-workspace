@@ -1,57 +1,171 @@
-"""Read only the Collect report calendar. No customer or registration actions."""
+"""Read the STEP Collect calendar and retrieve matching results on the report day."""
+import csv
+import hashlib
+import io
 import os
 import re
 import unicodedata
 from datetime import date, datetime
+from pathlib import Path
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 from probe import ORIGINS, START, ProbeStop, async_playwright, detect_block
 
 TOKYO = ZoneInfo("Asia/Tokyo")
-SCHEDULE_NAMES = {"スケジュール", "回収スケジュール", "口座振替スケジュール", "振替スケジュール", "スケジュール照会"}
-REPORT_HEADERS = {"振替結果報告日", "引落結果報告日", "引き落とし結果報告日", "回収結果報告日", "振替結果データ報告日"}
-DEBIT_HEADERS = {"振替日", "引落日", "引き落とし日"}
+SCHEDULE_URL = ORIGINS["collect"] + "/kaisyu/common/submenu-control?submenuForward=D41_W10"
+DEPARTMENT = "個別指導ステップ"
+RESULT_MAX_BYTES = 2_000_000
 
 
 def normalized(text):
-    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", text)).lstrip("■●")
+    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", text or ""))
 
 
-def date_in_cell(text):
-    match = re.fullmatch(r"(20\d{2})[年/.-](\d{1,2})[月/.-](\d{1,2})日?(?:\([月火水木金土日](?:曜(?:日)?)?\))?", normalized(text))
-    if match is None:
+def month_range(text):
+    m = re.fullmatch(r"(20\d{2})年(\d{1,2})月度[~～](20\d{2})年(\d{1,2})月度スケジュール", normalized(text))
+    if not m:
         return None
+    y1, m1, y2, m2 = map(int, m.groups())
     try:
-        return date(*map(int, match.groups()))
+        first, last = date(y1, m1, 1), date(y2, m2, 1)
     except ValueError:
         return None
+    if not 0 < (y2 - y1) * 12 + m2 - m1 <= 11:
+        return None
+    return first, last
+
+
+def date_in_cell(text, year, month):
+    m = re.fullmatch(r"(\d{1,2})月(\d{1,2})日\(([月火水木金土日])\)", normalized(text))
+    if not m:
+        return None
+    mth, day, weekday = m.groups()
+    try:
+        result = date(year + (int(mth) < month), int(mth), int(day))
+    except ValueError:
+        return None
+    return result if "月火水木金土日"[result.weekday()] == weekday else None
 
 
 def report_day(rows, target):
+    periods = {period for row in rows for cell in row if (period := month_range(cell))}
+    if len(periods) != 1 or not any(normalized(cell) == "27日(引落日)" for row in rows for cell in row):
+        return {"code": "schedule_unverified"}
+    first, last = next(iter(periods))
+    debit = None
+    period = None
     candidates = set()
-    indices = None
     for row in rows:
-        headers = [normalized(cell) for cell in row]
-        debit_columns = [i for i, label in enumerate(headers) if label in DEBIT_HEADERS]
-        report_columns = [i for i, label in enumerate(headers) if label in REPORT_HEADERS]
-        if len(debit_columns) == len(report_columns) == 1:
-            indices = debit_columns[0], report_columns[0]
+        cells = [normalized(cell) for cell in row]
+        if not cells:
             continue
-        if indices is None or len(row) <= max(indices):
+        m = re.fullmatch(r"(\d{1,2})月度", cells[0])
+        if m:
+            month = int(m[1])
+            try:
+                period = date(first.year + (month < first.month), month, 1)
+            except ValueError:
+                return {"code": "schedule_unverified"}
+            debit = None
             continue
-        debit, report = [date_in_cell(row[i]) for i in indices]
-        if debit and report and 0 <= (report - debit).days <= 45:
-            candidates.add((debit, report))
-    matching = sorted((debit, report) for debit, report in candidates if report == target)
-    if len(matching) == 1:
-        return {"code": "report_date_confirmed", "reportDate": target.isoformat(), "debitDate": matching[0][0].isoformat()}
+        if period is None or not first <= period <= last or len(cells) != 2:
+            continue
+        if cells[0] == "口座振替日":
+            debit = date_in_cell(cells[1], period.year, period.month)
+        if cells[0] == "回収結果連絡日" and debit is not None:
+            report = date_in_cell(cells[1], period.year, period.month)
+            if report and debit.month == period.month and 0 <= (report - debit).days <= 45:
+                candidates.add((period, debit, report))
+    matching = [item for item in candidates if item[2] == target]
     if len(matching) > 1:
         return {"code": "schedule_ambiguous"}
-    # Only declare that today is excluded when this table covers both sides of today.
-    if candidates and min(r for _, r in candidates) < target < max(r for _, r in candidates):
-        return {"code": "not_report_date", "nextReportDate": min(r for _, r in candidates if r > target).isoformat()}
+    if matching:
+        period, debit, report = matching[0]
+        return {"code": "report_date_confirmed", "reportDate": report.isoformat(),
+                "debitDate": debit.isoformat(), "collectionMonth": period.strftime("%Y-%m")}
+    # Require complete coverage through a later scheduled date before saying today is excluded.
+    months = (last.year - first.year) * 12 + last.month - first.month + 1
+    if len(candidates) == months and min(r for _, _, r in candidates) <= target < max(r for _, _, r in candidates):
+        period, debit, report = min((item for item in candidates if item[2] > target), key=lambda item: item[2])
+        return {"code": "not_report_date", "nextReportDate": report.isoformat(),
+                "debitDate": debit.isoformat(), "collectionMonth": period.strftime("%Y-%m")}
     return {"code": "schedule_unverified"}
+
+
+def parse_results(raw, debit_date, expected_count):
+    if not 0 < len(raw) <= RESULT_MAX_BYTES:
+        raise ProbeStop("result_size_invalid")
+    try:
+        content = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        try:
+            content = raw.decode("cp932")
+        except UnicodeDecodeError:
+            raise ProbeStop("result_encoding_invalid") from None
+    try:
+        rows = list(csv.reader(io.StringIO(content, newline=""), strict=True))
+    except csv.Error:
+        raise ProbeStop("result_layout_unverified") from None
+    rows = [row for row in rows if any(cell.strip() for cell in row)]
+    if not rows or len(rows[0]) != 9 or rows[0][0].strip() != "顧客番号" or rows[0][8].strip() != "振替結果コード":
+        raise ProbeStop("result_layout_unverified")
+    if len(rows) != expected_count + 1 or expected_count < 1:
+        raise ProbeStop("result_count_mismatch")
+    expected_day = debit_date.replace("-", "")
+    seen, failures = set(), []
+    for row in rows[1:]:
+        if len(row) != 9:
+            raise ProbeStop("result_layout_unverified")
+        student, day, amount, code = [row[i].strip() for i in (0, 2, 7, 8)]
+        if day != expected_day:
+            raise ProbeStop("result_date_mismatch")
+        if not re.fullmatch(r"[0-9]{3,8}", student) or student in seen or not re.fullmatch(r"[0-9]{1,9}", amount) or not re.fullmatch(r"[0-9]{1,3}", code):
+            raise ProbeStop("result_layout_unverified")
+        seen.add(student)
+        if int(code):
+            failures.append({"id": student, "amount": int(amount), "code": code})
+    return {"totalRows": expected_count, "failures": failures, "resultDigest": hashlib.sha256(raw).hexdigest()}
+
+
+async def download_results(page, calendar):
+    await page.get_by_role("button", name="メニュー画面へ", exact=True).click()
+    await page.get_by_role("button", name="■回収情報照会", exact=True).click()
+    await page.get_by_role("button", name="口座振替回収済明細ダウンロード", exact=True).click()
+    await page.get_by_role("heading", name="◆回収明細一覧", exact=True).wait_for()
+    await detect_block(page)
+    if "/kaisyu/A5/" not in urlsplit(page.url).path:
+        raise ProbeStop("result_screen_unverified")
+    date_label = calendar["debitDate"].replace("-", "/")
+    row = page.get_by_role("cell", name=date_label, exact=True).locator("..").filter(
+        has=page.get_by_role("cell", name=DEPARTMENT, exact=True))
+    matches = await row.count()
+    if not matches:
+        return {**calendar, "code": "result_not_published"}
+    if matches != 1:
+        raise ProbeStop("result_row_ambiguous")
+    cells = row.locator(":scope > td")
+    if await cells.count() != 8:
+        raise ProbeStop("result_layout_unverified")
+    count = normalized(await cells.nth(3).inner_text()).replace(",", "")
+    if not re.fullmatch(r"[0-9]{1,5}", count):
+        raise ProbeStop("result_count_mismatch")
+    button = row.get_by_role("button", name=re.compile(r"^(再)?ダウンロード$"))
+    if await button.count() != 1 or not await button.is_enabled():
+        return {**calendar, "code": "result_not_published"}
+    async with page.expect_download(timeout=20000) as event:
+        await button.click()
+    download = await event.value
+    try:
+        if not re.fullmatch(r"[^/\\]+\.txt", download.suggested_filename, re.IGNORECASE):
+            raise ProbeStop("result_file_type_unverified")
+        path = Path(await download.path())
+        if path.stat().st_size > RESULT_MAX_BYTES:
+            raise ProbeStop("result_size_invalid")
+        report = parse_results(path.read_bytes(), calendar["debitDate"], int(count))
+        return {**calendar, **report, "code": "result_ready"}
+    finally:
+        await download.delete()
 
 
 async def reporting_schedule():
@@ -65,14 +179,15 @@ async def reporting_schedule():
     try:
         async with async_playwright() as playwright:
             browser = await playwright.chromium.launch(headless=True)
-            context = await browser.new_context(accept_downloads=False, ignore_https_errors=False)
+            context = await browser.new_context(accept_downloads=True, ignore_https_errors=False)
             try:
                 async def guard(route):
                     request = route.request
                     url = urlsplit(request.url)
                     allowed = url.scheme == "https" and url.netloc == urlsplit(ORIGINS["collect"]).netloc
-                    allowed = allowed and (request.method in ("GET", "HEAD") or
-                        (request.method == "POST" and step in ("login", "schedule") and request.is_navigation_request()))
+                    allowed = allowed and (request.method in ("GET", "HEAD") or (
+                        request.method == "POST" and request.is_navigation_request()
+                        and step in ("login", "schedule", "result") and url.path.startswith("/kaisyu/")))
                     if allowed:
                         await route.continue_()
                     else:
@@ -87,7 +202,7 @@ async def reporting_schedule():
                     await page.locator(f'input[name="{field}"]').fill(os.environ[secret])
                 await page.locator('input[name="forward_login"]').click()
                 try:
-                    await page.get_by_role("button", name="■請求先顧客情報管理", exact=True).wait_for()
+                    await page.get_by_role("button", name="■回収情報照会", exact=True).wait_for()
                 except Exception:
                     await detect_block(page)
                     body = await page.locator("body").inner_text()
@@ -99,25 +214,25 @@ async def reporting_schedule():
                         return {"code": "authentication_rejected"}
                     return {"code": "login_not_confirmed"}
 
-                step = "read"
-                controls = page.locator('a:visible, button:visible, input[type="button"]:visible, input[type="submit"]:visible')
-                labels = await controls.evaluate_all("(items) => items.map(e => (e.innerText || e.value || e.getAttribute('alt') || '').trim())")
-                hits = [i for i, label in enumerate(labels) if normalized(label) in SCHEDULE_NAMES]
-                if len(hits) != 1:
-                    words = sorted({normalized(label) for label in labels if re.fullmatch(
-                        r"[ァ-ヶー一-龯ぁ-ん]{1,22}", normalized(label)) and re.search("スケジュール|結果|照会", normalized(label))})
-                    return {"code": "schedule_menu_unverified", "menuLabels": words[:20]}
-
                 step = "schedule"
-                await controls.nth(hits[0]).click()
-                await page.wait_for_load_state("domcontentloaded")
-                step = "read"
+                await page.goto(SCHEDULE_URL, wait_until="domcontentloaded")
                 await detect_block(page)
-                if re.search(r"権限がありません|利用する権限", await page.locator("body").inner_text()):
-                    return {"code": "schedule_permission_denied"}
-                rows = await page.locator("table tr").evaluate_all("(rows) => rows.map(r => [...r.querySelectorAll(':scope > th,:scope > td')].map(c => c.innerText))")
-                return report_day(rows, now.date())
+                await page.get_by_role("button", name="口座振替スケジュール参照", exact=True).click()
+                await page.get_by_role("heading", name="◆スケジュール照会（口座振替）", exact=True).wait_for()
+                await detect_block(page)
+                if not urlsplit(page.url).path.endswith("/D41_W10DSP"):
+                    raise ProbeStop("schedule_unverified")
+
+                rows = await page.locator("tr").evaluate_all("""(rows) => rows
+                    .filter(r => !r.querySelector('table'))
+                    .map(r => [...r.cells].map(c => c.innerText.trim()))""")
+                calendar = report_day(rows, now.date())
+                if calendar["code"] != "report_date_confirmed":
+                    return calendar
+                step = "result"
+                return await download_results(page, calendar)
             finally:
+                await context.close()
                 await browser.close()
     except ProbeStop as error:
         return {"code": error.code, "step": step}
