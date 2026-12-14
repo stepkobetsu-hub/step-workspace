@@ -114,7 +114,7 @@ def parse_results(raw, debit_date, expected_count):
     if len(rows) != expected_count + 1 or expected_count < 1:
         raise ProbeStop("result_count_mismatch")
     expected_day = debit_date.replace("-", "")
-    seen, failures = set(), []
+    seen, records, failures = set(), [], []
     for row in rows[1:]:
         if len(row) != 9:
             raise ProbeStop("result_layout_unverified")
@@ -124,9 +124,15 @@ def parse_results(raw, debit_date, expected_count):
         if not re.fullmatch(r"[0-9]{3,8}", student) or student in seen or not re.fullmatch(r"[0-9]{1,9}", amount) or not re.fullmatch(r"[0-9]{1,3}", code):
             raise ProbeStop("result_layout_unverified")
         seen.add(student)
-        if int(code):
-            failures.append({"id": student, "amount": int(amount), "code": code})
-    return {"totalRows": expected_count, "failures": failures, "resultDigest": hashlib.sha256(raw).hexdigest()}
+        amount_value = int(amount)
+        if not 0 < amount_value <= 100_000_000:
+            raise ProbeStop("result_layout_unverified")
+        record = {"id": student, "amount": amount_value, "code": str(int(code))}
+        records.append(record)
+        if record["code"] != "0":
+            failures.append(record)
+    return {"totalRows": expected_count, "records": records, "failures": failures,
+            "resultDigest": hashlib.sha256(raw).hexdigest()}
 
 
 async def download_results(page, calendar):
@@ -151,6 +157,9 @@ async def download_results(page, calendar):
     count = normalized(await cells.nth(3).inner_text()).replace(",", "")
     if not re.fullmatch(r"[0-9]{1,5}", count):
         raise ProbeStop("result_count_mismatch")
+    expected_amount = normalized(await cells.nth(4).inner_text()).replace(",", "").removesuffix("円")
+    if not re.fullmatch(r"[0-9]{1,14}", expected_amount):
+        raise ProbeStop("result_amount_mismatch")
     button = row.get_by_role("button", name=re.compile(r"^(再)?ダウンロード$"))
     if await button.count() != 1 or not await button.is_enabled():
         return {**calendar, "code": "result_not_published"}
@@ -164,6 +173,8 @@ async def download_results(page, calendar):
         if path.stat().st_size > RESULT_MAX_BYTES:
             raise ProbeStop("result_size_invalid")
         report = parse_results(path.read_bytes(), calendar["debitDate"], int(count))
+        if sum(record["amount"] for record in report["records"]) != int(expected_amount):
+            raise ProbeStop("result_amount_mismatch")
         return {**calendar, **report, "code": "result_ready"}
     finally:
         await download.delete()
